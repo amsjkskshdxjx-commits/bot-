@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: complaint-bot
+    runtime: python
+    rootDir: .
+    buildCommand: pip install flask requests gunicorn
+    startCommand: gunicorn app:app
