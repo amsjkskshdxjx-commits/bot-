@@ -4,24 +4,18 @@ from flask import Flask
 app = Flask(__name__)
 
 # ========== НАСТРОЙКИ ==========
-# Ссылка из твоего скриншота (с фильтром по серверу)
 API_URL = "https://grnd.gg/api/admin/complaints?status=0&server=%7B%22ru%22:%5B15%5D%7D"
 
-# Твои куки (вставлены напрямую для надежности)
 COOKIE_STRING = os.environ.get("SITE_COOKIE", "i18n_redirected=ru; grnd_sid=s%3A40NkB67qmnr3AOxDbMym8TG-S-ybyaoA.3wNpVjs1yXjEGCb66xoVYat8b0WgGNi5sX1LsL7FcTc; filters:/admin/complaints:region=%5B%22ru%22%5D; filters:/admin/complaints:server=%7B%22ru%22%3A%5B15%5D%7D")
 
-# Заголовки, скопированные из твоего Яндекс.Браузера
 HEADERS = {
     "Cookie": COOKIE_STRING,
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/154.0.0.0 YaBrowser/26.11.0.0 Safari/537.36",
     "Accept": "*/*",
-    "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Accept-Encoding": "gzip, deflate, br",
     "Accept-Language": "ru,en;q=0.9",
     "Origin": "https://grnd.gg",
     "Referer": "https://grnd.gg/admin/complaints",
-    "Sec-Ch-Ua": '"Chromium";v="154", "YaBrowser";v="26.11", "Not A(Brand";v="99", "Yowser";v="2.5"',
-    "Sec-Ch-Ua-Mobile": "?0",
-    "Sec-Ch-Ua-Platform": '"Windows"',
     "Sec-Fetch-Dest": "empty",
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-origin"
@@ -29,77 +23,79 @@ HEADERS = {
 
 TG_TOKEN = os.environ.get("TG_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
+
+# Список бесплатных российских прокси (HTTP/HTTPS)
+PROXIES = [
+    "http://185.253.219.98:8080",   # Москва
+    "http://109.248.154.226:3128",  # Санкт-Петербург
+    "http://46.191.197.121:8080",   # Екатеринбург
+    "http://94.198.40.13:8080"      # Новосибирск
+]
 # ===============================
 
-# Переменная для хранения ID сообщения, которое мы будем редактировать (чтобы не спамить)
 status_message_id = None
 
 def send_or_edit_status(text):
     global status_message_id
     url = f"https://api.telegram.org/bot{TG_TOKEN}/"
-    
     try:
         if status_message_id is None:
-            # Если сообщения еще нет, отправляем новое
             res = requests.post(url + "sendMessage", json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "Markdown"}, timeout=10).json()
             if res.get("ok"):
                 status_message_id = res["result"]["message_id"]
         else:
-            # Если сообщение уже есть, просто редактируем его
             requests.post(url + "editMessageText", json={"chat_id": TG_CHAT_ID, "message_id": status_message_id, "text": text, "parse_mode": "Markdown"}, timeout=10)
     except Exception as e:
         print("Ошибка ТГ:", e)
 
-# Храним ID жалоб, которые мы уже видели (чтобы не дублировать)
 sent_ids = set()
 
 def poll():
-    # Отправляем первое сообщение со статусом
-    send_or_edit_status("🚀 *Бот запущен!*\nПроверяю сайт...")
+    send_or_edit_status("🚀 *Бот запущен!*\nИщу рабочий прокси...")
     
     while True:
-        try:
-            r = requests.get(API_URL, headers=HEADERS, timeout=15)
+        success = False
+        for proxy in PROXIES:
+            try:
+                proxy_dict = {"http": proxy, "https": proxy}
+                r = requests.get(API_URL, headers=HEADERS, proxies=proxy_dict, timeout=10)
+                
+                if r.status_code == 200:
+                    data = r.json()
+                    complaints = data if isinstance(data, list) else data.get("data", [])
+                    count = len(complaints)
+                    
+                    if count > 0:
+                        status_text = f"📊 *Статус:* В работе (Прокси: {proxy.split(':')[1]})\n\n🔍 Вижу *{count}* новых жалоб."
+                    else:
+                        status_text = f"📊 *Статус:* Ожидание (Прокси: {proxy.split(':')[1]})\n\n✅ Жалоб нет."
+                    
+                    send_or_edit_status(status_text)
+                    
+                    for c in complaints:
+                        cid = int(c.get("id", 0))
+                        if cid not in sent_ids:
+                            username = c.get('user', c.get('username', c.get('author', 'Неизвестно')))
+                            reason = c.get('reason', c.get('text', c.get('comment', 'Нет текста')))
+                            text = f"🚨 **Новая жалоба!**\n\n🆔 ID: `{cid}`\n👤 От: `{username}`\n📝 Причина: {reason}\n\n🔗 [Перейти](https://grnd.gg/complaints/{cid})"
+                            
+                            try:
+                                requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "Markdown"}, timeout=10)
+                                sent_ids.add(cid)
+                            except Exception as e:
+                                print(f"Ошибка ТГ: {e}")
+                    
+                    success = True
+                    break # Если сработало, выходим из цикла прокси
+                    
+            except requests.exceptions.RequestException:
+                continue # Если прокси не работает, пробуем следующий
+                
+        if not success:
+            send_or_edit_status("⚠️ *Все прокси не работают.*\nПробую снова через 30 секунд...")
             
-            if r.status_code == 200:
-                data = r.json()
-                complaints = data if isinstance(data, list) else data.get("data", [])
-                count = len(complaints)
-                
-                # Формируем текст статуса
-                if count > 0:
-                    status_text = f"📊 *Статус:* В работе\n\n🔍 Вижу *{count}* новых жалоб на сайте."
-                else:
-                    status_text = "📊 *Статус:* Ожидание\n\n✅ Сейчас новых жалоб нет."
-                
-                # Обновляем статусное сообщение (редактируем)
-                send_or_edit_status(status_text)
-                
-                # Отправляем сами жалобы (каждую отдельным сообщением)
-                for c in complaints:
-                    cid = int(c.get("id", 0))
-                    if cid not in sent_ids:
-                        username = c.get('user', c.get('username', c.get('author', 'Неизвестно')))
-                        reason = c.get('reason', c.get('text', c.get('comment', 'Нет текста')))
-                        text = f"🚨 **Новая жалоба!**\n\n🆔 ID: `{cid}`\n👤 От: `{username}`\n📝 Причина: {reason}\n\n🔗 [Перейти](https://grnd.gg/complaints/{cid})"
-                        
-                        try:
-                            requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "Markdown"}, timeout=10)
-                            sent_ids.add(cid)
-                        except Exception as e:
-                            print(f"Не удалось отправить жалобу {cid}: {e}")
+        time.sleep(30)
 
-            else:
-                # Если сайт выдал ошибку (404, 403 и т.д.)
-                send_or_edit_status(f"⚠️ *Ошибка доступа к сайту!*\nКод: {r.status_code}.\nПроверь куки или IP-адрес.")
-                
-        except Exception as e:
-            print("Ошибка в цикле:", e)
-            send_or_edit_status(f"💥 *Ошибка кода:*\n`{e}`")
-            
-        time.sleep(30) # Проверка каждые 30 секунд
-
-# Запускаем бота в фоне
 threading.Thread(target=poll, daemon=True).start()
 
 @app.route("/")
